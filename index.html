@@ -20,6 +20,12 @@
   textarea{width:100%;height:100px;font-size:11px;font-family:Consolas,monospace;
            box-sizing:border-box;margin-top:6px}
   #status{font-size:12px;color:#1565c0;margin-top:6px;line-height:1.5}
+  #searchRow{display:flex;gap:4px;margin-bottom:4px}
+  #searchRow input{flex:1;padding:6px 8px;border:1px solid #bbb;border-radius:6px;font-size:13px}
+  #searchResults{border:1px solid #ddd;border-radius:6px;margin-bottom:6px;max-height:180px;overflow:auto;background:#fafafa}
+  .sr-item{padding:7px 10px;font-size:12px;cursor:pointer;border-bottom:1px solid #eee;line-height:1.4}
+  .sr-item:hover{background:#e8f5e9}
+  .sr-item .sr-sub{color:#999;font-size:11px}
   .wp-dot{background:#1b5e20;border:2px solid #fff;border-radius:50%;width:12px;height:12px;
           box-shadow:0 1px 4px rgba(0,0,0,.5)}
 </style>
@@ -33,6 +39,12 @@
      ② 点"生成平滑轨迹"得到自然曲线，绿点可拖动微调<br>
      ③ 路线完全沿道路时可用"吸附道路"（OSRM 路网规划）<br>
      ④ "复制/下载轨迹 JSON" 导出坐标数组</p>
+  <div id="searchRow">
+    <input id="searchInput" type="text" placeholder="搜索地点，如：华南农业大学操场"
+           onkeydown="if(event.key==='Enter')searchPlaces()"/>
+    <button onclick="searchPlaces()">搜索</button>
+  </div>
+  <div id="searchResults" style="display:none"></div>
   <div>
     <button onclick="undo()">撤销点</button>
     <button onclick="clearAll()" class="warn">清空</button>
@@ -196,6 +208,60 @@ map.on('click', function(e){
   if (waypoints.length >= 2) buildSmooth(true);
   status('已选 ' + waypoints.length + ' 个路径点');
 });
+
+async function searchPlaces(){
+  const q = document.getElementById('searchInput').value.trim();
+  if (!q){ status('请输入地点名'); return; }
+  const box = document.getElementById('searchResults');
+  box.style.display = 'block';
+  box.innerHTML = '<div class="sr-item">搜索中…</div>';
+  status('正在搜索：' + q);
+  try {
+    // Photon（OSM 数据，免 key），返回 WGS-84 坐标
+    const url = 'https://photon.komoot.io/api/?q=' + encodeURIComponent(q) + '&limit=6';
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const data = await resp.json();
+    const feats = data.features || [];
+    if (!feats.length){
+      box.innerHTML = '<div class="sr-item">没有找到结果</div>';
+      status('搜索无结果');
+      return;
+    }
+    box.innerHTML = '';
+    feats.forEach(function(f){
+      const p = f.properties || {};
+      const c = f.geometry && f.geometry.coordinates;
+      if (!c) return;
+      const name = p.name || (p.street || '') || '(未命名)';
+      const sub = [p.city, p.district, p.state, p.country].filter(Boolean).join(' · ');
+      const div = document.createElement('div');
+      div.className = 'sr-item';
+      div.innerHTML = '<b>' + escapeHtml(name) + '</b><div class="sr-sub">' + escapeHtml(sub) + '</div>';
+      div.onclick = function(){
+        // 飞过去：显示用 GCJ-02，加入路径点用 WGS-84
+        const g = wgs84ToGcj02(c[0], c[1]);
+        map.setView([g[1], g[0]], Math.max(map.getZoom(), 16));
+        waypoints.push([c[0], c[1]]);
+        drawMarkers();
+        if (waypoints.length >= 2) buildSmooth(true);
+        box.style.display = 'none';
+        status('已添加路径点：' + name + '（' + waypoints.length + ' 个点）');
+      };
+      box.appendChild(div);
+    });
+    status('找到 ' + feats.length + ' 个结果，点击定位并添加为路径点');
+  } catch (err){
+    box.innerHTML = '<div class="sr-item">搜索失败：' + escapeHtml(String(err)) + '</div>';
+    status('搜索服务不可用（Photon 需联网）');
+  }
+}
+
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, function(ch){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+  });
+}
 
 function undo(){
   waypoints.pop();

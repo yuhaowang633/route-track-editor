@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>轨迹编辑器 · Route Track Editor</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  html,body,#map{height:100%;margin:0;font-family:system-ui,"Microsoft YaHei",sans-serif}
+  #panel{position:absolute;top:12px;right:12px;z-index:999;background:#fff;border-radius:10px;
+         box-shadow:0 2px 12px rgba(0,0,0,.25);padding:14px;width:340px;max-height:88vh;overflow:auto}
+  #panel h3{margin:0 0 4px;font-size:16px}
+  #panel .sub{font-size:11px;color:#999;margin-bottom:8px}
+  #panel p{font-size:12px;color:#666;margin:6px 0;line-height:1.55}
+  button{padding:6px 10px;margin:3px 2px;border:1px solid #2e7d32;background:#e8f5e9;
+         color:#1b5e20;border-radius:6px;cursor:pointer;font-size:13px}
+  button.primary{background:#2e7d32;color:#fff}
+  button.warn{border-color:#b71c1c;background:#ffebee;color:#b71c1c}
+  textarea{width:100%;height:100px;font-size:11px;font-family:Consolas,monospace;
+           box-sizing:border-box;margin-top:6px}
+  #status{font-size:12px;color:#1565c0;margin-top:6px;line-height:1.5}
+  .wp-dot{background:#1b5e20;border:2px solid #fff;border-radius:50%;width:12px;height:12px;
+          box-shadow:0 1px 4px rgba(0,0,0,.5)}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h3>轨迹编辑器</h3>
+  <div class="sub">Route Track Editor · 导出 WGS-84 轨迹 JSON</div>
+  <p>① 在地图上点路径点（广场、操场、道路都可以）<br>
+     ② 点"生成平滑轨迹"得到自然曲线，绿点可拖动微调<br>
+     ③ 路线完全沿道路时可用"吸附道路"（OSRM 路网规划）<br>
+     ④ "复制/下载轨迹 JSON" 导出坐标数组</p>
+  <div>
+    <button onclick="undo()">撤销点</button>
+    <button onclick="clearAll()" class="warn">清空</button>
+    <button class="primary" onclick="buildSmooth()">生成平滑轨迹</button>
+    <button onclick="buildSnapped()">吸附道路</button>
+    <button class="primary" onclick="copyJson()">复制轨迹 JSON</button>
+    <button onclick="downloadJson()">下载 .json</button>
+  </div>
+  <div id="status">就绪。地图为高德瓦片（GCJ-02），导出时内部自动换算为 WGS-84。</div>
+  <textarea id="out" readonly placeholder='导出的格式: [[lon,lat],[lon,lat],...] (WGS-84)'></textarea>
+</div>
+<script>
+const PI = Math.PI, AXIS = 6378245.0, EE = 0.00669342162296594323;
+function outOfChina(lon, lat){ return !(lon > 73.66 && lon < 135.05 && lat > 3.86 && lat < 53.55); }
+function transformLat(x, y){
+  let r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
+  r += (20*Math.sin(6*x*PI) + 20*Math.sin(2*x*PI)) * 2/3;
+  r += (20*Math.sin(y*PI) + 40*Math.sin(y/3*PI)) * 2/3;
+  r += (160*Math.sin(y/12*PI) + 320*Math.sin(y*PI/30)) * 2/3;
+  return r;
+}
+function transformLon(x, y){
+  let r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
+  r += (20*Math.sin(6*x*PI) + 20*Math.sin(2*x*PI)) * 2/3;
+  r += (20*Math.sin(x*PI) + 40*Math.sin(x/3*PI)) * 2/3;
+  r += (150*Math.sin(x/12*PI) + 300*Math.sin(x/30*PI)) * 2/3;
+  return r;
+}
+function wgs84ToGcj02(lon, lat){
+  if (outOfChina(lon, lat)) return [lon, lat];
+  let dLat = transformLat(lon - 105, lat - 35);
+  let dLon = transformLon(lon - 105, lat - 35);
+  const radLat = lat / 180 * PI;
+  let magic = Math.sin(radLat); magic = 1 - EE * magic * magic;
+  const sqrtMagic = Math.sqrt(magic);
+  dLat = (dLat * 180) / ((AXIS * (1 - EE)) / (magic * sqrtMagic) * PI);
+  dLon = (dLon * 180) / (AXIS / sqrtMagic * Math.cos(radLat) * PI);
+  return [lon + dLon, lat + dLat];
+}
+function gcj02ToWgs84(lon, lat){
+  const g = wgs84ToGcj02(lon, lat);
+  return [lon * 2 - g[0], lat * 2 - g[1]];
+}
+
+const map = L.map('map', { maxZoom: 22 }).setView([31.2304, 121.4737], 13);
+const tileOpts = { maxNativeZoom: 18, maxZoom: 22, attribution: '高德地图' };
+const roadLayer = L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
+  Object.assign({ subdomains: ['1','2','3','4'] }, tileOpts));
+const satLayer = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
+  Object.assign({ subdomains: ['1','2','3','4'] }, tileOpts));
+const hybridLayer = L.tileLayer('https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
+  Object.assign({ subdomains: ['1','2','3','4'] }, tileOpts));
+roadLayer.addTo(map);
+L.control.layers(
+  { '标准地图': roadLayer, '卫星图': satLayer, '卫星+标注': hybridLayer },
+  null, { position: 'topleft' }
+).addTo(map);
+
+let waypoints = [];   // WGS84 [lon, lat]
+let markers = [];
+let routeLine = null;
+let currentPts = null;
+
+function status(t){ document.getElementById('status').textContent = t; }
+
+function drawMarkers(){
+  markers.forEach(m => map.removeLayer(m));
+  markers = waypoints.map((w, i) => {
+    const g = wgs84ToGcj02(w[0], w[1]);
+    const m = L.marker([g[1], g[0]], { draggable: true, icon: L.divIcon({className:'wp-dot', iconSize:[12,12]}) })
+      .addTo(map).bindTooltip(String(i + 1), {permanent: true, direction: 'right'});
+    m.on('dragend', function(e){
+      const ll = e.target.getLatLng();
+      waypoints[i] = gcj02ToWgs84(ll.lng, ll.lat);
+      buildSmooth(true);
+    });
+    return m;
+  });
+}
+
+function drawRoute(pts, color){
+  if (routeLine) map.removeLayer(routeLine);
+  const disp = pts.map(w => { const g = wgs84ToGcj02(w[0], w[1]); return [g[1], g[0]]; });
+  routeLine = L.polyline(disp, {color: color || '#d32f2f', weight: 5, opacity: .85}).addTo(map);
+}
+
+function pathLenM(pts){
+  let total = 0;
+  for (let i = 1; i < pts.length; i++){
+    const dlat = (pts[i][1] - pts[i-1][1]) * 111000;
+    const dlon = (pts[i][0] - pts[i-1][0]) * 111000 * Math.cos(pts[i][1] * PI / 180);
+    total += Math.hypot(dlat, dlon);
+  }
+  return total;
+}
+
+function chaikin(pts, iter){
+  let out = pts;
+  for (let k = 0; k < iter; k++){
+    if (out.length < 3) break;
+    const next = [out[0]];
+    for (let i = 0; i < out.length - 1; i++){
+      const p = out[i], q = out[i + 1];
+      next.push([p[0]*0.75 + q[0]*0.25, p[1]*0.75 + q[1]*0.25]);
+      next.push([p[0]*0.25 + q[0]*0.75, p[1]*0.25 + q[1]*0.75]);
+    }
+    next.push(out[out.length - 1]);
+    out = next;
+  }
+  return out;
+}
+
+function resample(pts, stepM){
+  if (pts.length < 2) return pts.slice();
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++){
+    const a = pts[i-1], b = pts[i];
+    const dlat = (b[1] - a[1]) * 111000;
+    const dlon = (b[0] - a[0]) * 111000 * Math.cos(a[1] * PI / 180);
+    const d = Math.hypot(dlat, dlon);
+    const n = Math.max(1, Math.round(d / stepM));
+    for (let k = 1; k <= n; k++){
+      const t = k / n;
+      out.push([a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t]);
+    }
+  }
+  return out;
+}
+
+function buildSmooth(silent){
+  if (waypoints.length < 2){ if (!silent) status('至少需要 2 个路径点'); return; }
+  const smooth = chaikin(waypoints.slice(), 3);
+  currentPts = resample(smooth, 5);
+  drawRoute(currentPts, '#d32f2f');
+  const km = (pathLenM(currentPts) / 1000).toFixed(2);
+  status('平滑轨迹：' + km + ' 公里（' + currentPts.length + ' 个点，绿点可拖动微调）');
+  document.getElementById('out').value = JSON.stringify(currentPts.map(p => [ +p[0].toFixed(6), +p[1].toFixed(6) ]));
+}
+
+async function buildSnapped(){
+  if (waypoints.length < 2){ status('至少需要 2 个路径点'); return; }
+  status('正在请求路网规划（OSRM）…');
+  const coords = waypoints.map(p => p[0].toFixed(6) + ',' + p[1].toFixed(6)).join(';');
+  try {
+    const resp = await fetch('https://router.project-osrm.org/route/v1/foot/' + coords + '?overview=full&geometries=geojson');
+    const data = await resp.json();
+    if (!data.routes || !data.routes.length){ status('规划失败'); return; }
+    const geo = data.routes[0].geometry.coordinates;
+    currentPts = geo.map(c => [c[0], c[1]]);
+    drawRoute(currentPts, '#1565c0');
+    const km = (data.routes[0].distance / 1000).toFixed(2);
+    status('已吸附道路：' + km + ' 公里（蓝色线）');
+    document.getElementById('out').value = JSON.stringify(currentPts.map(p => [ +p[0].toFixed(6), +p[1].toFixed(6) ]));
+  } catch (err){ status('请求出错：' + err); }
+}
+
+map.on('click', function(e){
+  const w = gcj02ToWgs84(e.latlng.lng, e.latlng.lat);
+  waypoints.push(w);
+  drawMarkers();
+  if (waypoints.length >= 2) buildSmooth(true);
+  status('已选 ' + waypoints.length + ' 个路径点');
+});
+
+function undo(){
+  waypoints.pop();
+  drawMarkers();
+  if (waypoints.length >= 2) buildSmooth(true);
+  else if (routeLine){ map.removeLayer(routeLine); routeLine = null; }
+  status('已选 ' + waypoints.length + ' 个路径点');
+}
+function clearAll(){
+  waypoints = [];
+  drawMarkers();
+  if (routeLine){ map.removeLayer(routeLine); routeLine = null; }
+  currentPts = null;
+  document.getElementById('out').value = '';
+  status('已清空');
+}
+function copyJson(){
+  const t = document.getElementById('out');
+  if (!t.value){ status('先生成轨迹'); return; }
+  t.select(); document.execCommand('copy');
+  status('已复制到剪贴板');
+}
+function downloadJson(){
+  const t = document.getElementById('out');
+  if (!t.value){ status('先生成轨迹'); return; }
+  const blob = new Blob([t.value], {type: 'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'route_' + new Date().toISOString().slice(0,19).replace(/[:T]/g, '-') + '.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+  status('已下载 JSON 文件');
+}
+</script>
+</body>
+</html>
